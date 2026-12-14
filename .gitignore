@@ -6,3 +6,7 @@ __pycache__/
 data/
 tfhub_cache/
 pip_cache/
+
+# Eksperimen Enron (lokal)
+dataset/
+models/enron/
