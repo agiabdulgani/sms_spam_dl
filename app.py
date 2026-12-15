@@ -1,5 +1,4 @@
 ﻿from pathlib import Path
-import hashlib
 import json
 import numpy as np
 import streamlit as st
@@ -14,190 +13,233 @@ except Exception:
     HAS_TF_HUB = False
 
 st.set_page_config(
-    page_title="SMS Spam Detection (NLP & Deep Learning)",
+    page_title="Spam Detection (NLP & Deep Learning)",
     page_icon="📩",
     layout="centered",
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
+ENRON_DIR = MODELS_DIR / "enron"
+
+DEFAULT_USE_HANDLE = "https://tfhub.dev/google/universal-sentence-encoder/4"
 
 
-def _text_to_hashed_embedding_batch(texts: list[str], dim: int = 512) -> np.ndarray:
-    """Fallback embedding 512-dimensi berbasis word + char n-gram hashing jika TF-Hub tidak tersedia."""
-    batch = np.zeros((len(texts), dim), dtype=np.float32)
-    for row_idx, raw_text in enumerate(texts):
-        s = (raw_text or "").lower().strip()
-        if not s:
-            continue
-        tokens = s.split()
-        features = list(tokens)
-        # Tambahkan bigram kata & character n-gram (3-5)
-        features.extend(f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1))
-        cleaned = "".join(ch for ch in s if not ch.isspace())
-        for n in (3, 4, 5):
-            if len(cleaned) >= n:
-                features.extend(cleaned[i : i + n] for i in range(len(cleaned) - n + 1))
-
-        for feat in features:
-            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-            val = int.from_bytes(digest, "little")
-            idx = val % dim
-            sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
-            batch[row_idx, idx] += sign
-
-        norm = np.linalg.norm(batch[row_idx])
-        if norm > 0:
-            batch[row_idx] /= norm
-    return batch
+def _extract_use_handle(config_path: Path) -> str:
+    if not config_path.exists():
+        return DEFAULT_USE_HANDLE
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        for layer in cfg.get("layers", []):
+            layer_cfg = layer.get("config", {})
+            if isinstance(layer_cfg, dict):
+                if "handle" in layer_cfg and isinstance(layer_cfg["handle"], str):
+                    return layer_cfg["handle"]
+                inner_fn = layer_cfg.get("function")
+                if isinstance(inner_fn, dict) and "handle" in inner_fn:
+                    return inner_fn["handle"]
+    except Exception:
+        pass
+    return DEFAULT_USE_HANDLE
 
 
-def _build_classifier_head(weights_path: Path | None) -> keras.Model:
-    emb_input = keras.Input(shape=(512,), dtype="float32", name="embedding_input")
-    x = keras.layers.Dense(64, activation="relu")(emb_input)
-    x = keras.layers.Dropout(0.3)(x)
-    output = keras.layers.Dense(1, activation="sigmoid", name="spam_prob")(x)
-    head = keras.Model(inputs=emb_input, outputs=output, name="spam_classifier_head")
-    if weights_path is not None and weights_path.exists():
-        try:
-            head.load_weights(weights_path, skip_mismatch=True)
-        except Exception:
-            pass
-    return head
+def _build_use_keras_model(use_handle: str) -> keras.Model:
+    if not HAS_TF_HUB or hub is None:
+        raise RuntimeError("TensorFlow Hub tidak tersedia di environment ini.")
+
+    use_layer = hub.KerasLayer(
+        use_handle,
+        trainable=False,
+        name="universal_sentence_encoder",
+    )
+
+    text_input = keras.Input(shape=(), dtype=tf.string, name="text_input")
+
+    def _encode(inputs):
+        strings = tf.cast(tf.reshape(inputs, [-1]), tf.string)
+        return use_layer(strings)
+
+    embeddings = keras.layers.Lambda(
+        _encode,
+        output_shape=(512,),
+        name="use_embedding",
+    )(text_input)
+
+    x = keras.layers.Dense(64, activation="relu", name="dense_64")(embeddings)
+    x = keras.layers.Dropout(0.3, name="dropout_03")(x)
+    outputs = keras.layers.Dense(1, activation="sigmoid", name="spam_prob")(x)
+
+    return keras.Model(inputs=text_input, outputs=outputs, name="use_spam_detector")
 
 
-def build_use_model_from_config(config_path: Path, weights_path: Path):
-    """Membangun model USE Transfer Learning jika TF-Hub aktif; jika tidak, pakai fallback embedding + head."""
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-
-    if HAS_TF_HUB and hub is not None:
-        try:
-            use_handle = "https://tfhub.dev/google/universal-sentence-encoder/4"
-            for layer in cfg.get("layers", []):
-                layer_cfg = layer.get("config", {})
-                if isinstance(layer_cfg, dict) and "handle" in layer_cfg:
-                    use_handle = layer_cfg["handle"]
-                    break
-
-            use_layer = hub.KerasLayer(
-                use_handle,
-                trainable=False,
-                name="universal_sentence_encoder",
-            )
-
-            text_input = keras.Input(shape=(), dtype="string", name="text_input")
-
-            def encode_text(x):
-                x_str = tf.cast(x, tf.string)
-                return use_layer(x_str)
-
-            embedding_layer = keras.layers.Lambda(
-                encode_text,
-                output_shape=(512,),
-                name="use_embedding",
-            )(text_input)
-
-            x = keras.layers.Dense(64, activation="relu")(embedding_layer)
-            x = keras.layers.Dropout(0.3)(x)
-            output = keras.layers.Dense(1, activation="sigmoid", name="spam_prob")(x)
-
-            model = keras.Model(inputs=text_input, outputs=output, name="use_spam_detector")
-            model.load_weights(weights_path, skip_mismatch=True)
-            return model, "USE Transfer Learning"
-        except Exception:
-            pass
-
-    head = _build_classifier_head(weights_path)
-    return head, "Fallback Embedding (512-d) + Dense Classifier"
-
-
-@st.cache_resource
-def load_spam_model():
+@st.cache_resource(show_spinner=False)
+def load_sms_use_model() -> tuple[keras.Model, str]:
+    keras_full = MODELS_DIR / "use_transfer_learning_model.keras"
     use_weights = MODELS_DIR / "use_transfer_learning.weights.h5"
     use_config = MODELS_DIR / "model_3_config.json"
 
-    if use_weights.exists() and use_config.exists():
-        return build_use_model_from_config(use_config, use_weights)
+    errors: list[str] = []
 
-    keras_full = MODELS_DIR / "use_transfer_learning_model.keras"
-    if keras_full.exists() and HAS_TF_HUB and hub is not None:
+    if keras_full.exists():
+        custom_objs = {"KerasLayer": hub.KerasLayer} if (HAS_TF_HUB and hub is not None) else {}
         try:
-            m = keras.models.load_model(
-                keras_full, custom_objects={"KerasLayer": hub.KerasLayer}
-            )
-            return m, "USE Transfer Learning (.keras)"
-        except Exception:
-            pass
+            model = keras.models.load_model(keras_full, custom_objects=custom_objs)
+            return model, f"SMS USE Transfer Learning ({keras_full.name})"
+        except Exception as exc:
+            errors.append(f"Gagal load {keras_full.name}: {exc}")
 
     if use_weights.exists():
-        return _build_classifier_head(use_weights), "Fallback Embedding (512-d) + Dense Classifier"
+        if not HAS_TF_HUB or hub is None:
+            errors.append(
+                "File bobot USE ditemukan, tetapi `tensorflow_hub` tidak tersedia."
+            )
+        else:
+            try:
+                handle = _extract_use_handle(use_config)
+                model = _build_use_keras_model(handle)
+                _ = model(tf.constant(["warmup sample text"], dtype=tf.string))
+                model.load_weights(use_weights)
+                return model, "SMS USE Transfer Learning (rebuilt + weights.h5)"
+            except Exception as exc:
+                errors.append(f"Gagal rebuild/load weights USE: {exc}")
 
-    raise FileNotFoundError(
-        f"File bobot/model tidak ditemukan di {MODELS_DIR}. Pastikan file hasil penyimpanan sudah ada."
+    detail = "\n- ".join(errors) if errors else "Tidak ada file model/bobot SMS USE yang cocok."
+    raise RuntimeError(f"Model SMS USE tidak dapat dimuat dari `{MODELS_DIR}`.\n- {detail}")
+
+
+@st.cache_resource(show_spinner=False)
+def load_enron_bilstm_model() -> tuple[keras.Model, str]:
+    enron_keras = ENRON_DIR / "enron_model_2_bilstm.keras"
+    if not enron_keras.exists():
+        raise FileNotFoundError(
+            f"File model Enron tidak ditemukan di `{enron_keras}`. "
+            "Jika di-deploy ke cloud, pastikan file `.keras` tersedia atau gunakan model SMS USE."
+        )
+    model = keras.models.load_model(enron_keras)
+    return model, f"Email Enron Bi-LSTM ({enron_keras.name})"
+
+
+def predict_spam_probability(
+    model: keras.Model,
+    text: str,
+    invert_prob: bool = False,
+) -> float:
+    cleaned = text.strip()
+    input_tensor = tf.constant([cleaned], dtype=tf.string)
+    preds = model(input_tensor, training=False)
+    raw_prob = float(tf.reshape(preds, [-1])[0].numpy())
+    raw_prob = float(np.clip(raw_prob, 0.0, 1.0))
+    prob = (1.0 - raw_prob) if invert_prob else raw_prob
+    return float(np.clip(prob, 0.0, 1.0))
+
+
+st.title("📩 Deteksi Spam (NLP & Deep Learning)")
+st.caption(
+    "Klasifikasi pesan **SPAM** vs **HAM** dengan pilihan model **SMS (USE Transfer Learning)** "
+    "atau **Email Enron (Bi-LSTM)**."
+)
+
+with st.sidebar:
+    st.header("Pengaturan Model & Prediksi")
+    selected_model_mode = st.radio(
+        "Pilih model:",
+        options=[
+            "SMS Spam (USE Transfer Learning)",
+            "Email Enron (Bi-LSTM)",
+        ],
     )
+    threshold = st.slider(
+        "Ambang batas SPAM (threshold)",
+        min_value=0.10,
+        max_value=0.90,
+        value=0.50,
+        step=0.05,
+        help="Probabilitas SPAM >= threshold akan diklasifikasikan sebagai SPAM.",
+    )
+    invert_enron = False
+    if selected_model_mode == "Email Enron (Bi-LSTM)":
+        invert_enron = st.checkbox(
+            "Balikkan skor probabilitas (1 - skor mentah)",
+            value=False,
+            help="Aktifkan jika output mentah model Enron bernilai kecil untuk spam dan besar untuk ham.",
+        )
 
+    st.divider()
+    st.markdown("**Status Environment**")
+    st.write(f"TensorFlow: `{tf.__version__}`")
+    st.write(f"Keras: `{keras.__version__}`")
+    st.write(f"TF-Hub tersedia: `{'Ya' if HAS_TF_HUB else 'Tidak'}`")
 
-def predict_spam_probability(model, model_label: str, text: str) -> float:
-    cleaned_text = text.strip()
-    if "Fallback Embedding" in model_label:
-        emb = _text_to_hashed_embedding_batch([cleaned_text], dim=512)
-        return float(model.predict(emb, verbose=0).ravel()[0])
-    arr = np.asarray([cleaned_text], dtype=object)
-    return float(model.predict(arr, verbose=0).ravel()[0])
-
-
-st.title("📩 Deteksi SMS Spam (NLP & Deep Learning)")
-st.write(
-    "Aplikasi klasifikasi pesan **SPAM** vs **HAM** (pesan normal) berbasis "
-    "**Universal Sentence Encoder (USE Transfer Learning)**."
-)
-
-threshold = st.slider(
-    "Ambang batas probabilitas SPAM (threshold)",
-    min_value=0.10,
-    max_value=0.90,
-    value=0.50,
-    step=0.05,
-)
-
-contoh_pilihan = {
-    "-- Pilih contoh SMS cepat --": "",
-    "Spam (EN - Hadiah & Link)": "CONGRATULATIONS! You won a free  gift card. Claim now at bit.ly/win1000",
-    "Ham (ID - Keperluan Kampus)": "Halo pak, besok bimbingan tugas akhir jam berapa ya di kampus?",
-    "Spam-like (ID - Hadiah Pulsa)": "SELAMAT! Nomor anda terpilih mendapatkan hadiah pulsa 100rb, balas MAU sekarang.",
-    "Ham (EN - Jadwal Harian)": "Hey, are we still meeting at the library around 2 PM today?",
-}
+if selected_model_mode == "SMS Spam (USE Transfer Learning)":
+    contoh_pilihan = {
+        "-- Pilih contoh cepat --": "",
+        "Spam (EN - Hadiah & Link)": "CONGRATULATIONS! You won a free gift card. Claim now at bit.ly/win1000",
+        "Ham (ID - Keperluan Kampus)": "Halo pak, besok bimbingan tugas akhir jam berapa ya di kampus?",
+        "Spam-like (ID - Hadiah Pulsa)": "SELAMAT! Nomor anda terpilih mendapatkan hadiah pulsa 100rb, balas MAU sekarang.",
+        "Ham (EN - Jadwal Harian)": "Hey, are we still meeting at the library around 2 PM today?",
+    }
+    input_label = "Masukkan teks SMS / pesan:"
+    placeholder_text = "Ketik atau tempel isi pesan SMS di sini..."
+else:
+    contoh_pilihan = {
+        "-- Pilih contoh cepat --": "",
+        "Ham (EN - Jadwal Rapat Tim)": "Hi team, please review the attached meeting schedule for tomorrow morning.",
+        "Spam (EN - Hadiah & Klaim)": "CONGRATULATIONS! You won a free cash prize, click here now to claim!",
+        "Ham (EN - Koordinasi Proyek)": "Hi John, can you share the updated budget spreadsheet before 4 PM?",
+        "Spam (EN - Promo / Penawaran)": "Limited offer! Get cheap pills and instant loans with zero credit check.",
+    }
+    input_label = "Masukkan teks email / pesan:"
+    placeholder_text = "Ketik atau tempel isi email di sini..."
 
 selected_example = st.selectbox("Contoh pesan uji coba:", list(contoh_pilihan.keys()))
-default_text = contoh_pilihan[selected_example] if selected_example != "-- Pilih contoh SMS cepat --" else ""
-
-sms_text = st.text_area(
-    "Masukkan teks SMS / pesan:",
-    value=default_text,
-    height=120,
-    placeholder="Ketik atau tempel isi pesan SMS di sini...",
+default_text = (
+    contoh_pilihan[selected_example]
+    if selected_example != "-- Pilih contoh cepat --"
+    else ""
 )
 
-if st.button("Analisis Pesan", type="primary"):
-    if not sms_text.strip():
+pesan_text = st.text_area(
+    input_label,
+    value=default_text,
+    height=130,
+    placeholder=placeholder_text,
+)
+
+if st.button("Analisis Pesan", type="primary", use_container_width=True):
+    if not pesan_text.strip():
         st.warning("Silakan masukkan isi pesan terlebih dahulu.")
     else:
-        with st.spinner("Memproses dan memprediksi pesan..."):
-            model, model_label = load_spam_model()
-            prob = predict_spam_probability(model, model_label, sms_text)
+        try:
+            with st.spinner("Memuat model dan menganalisis pesan..."):
+                if selected_model_mode == "SMS Spam (USE Transfer Learning)":
+                    model, model_label = load_sms_use_model()
+                    prob = predict_spam_probability(model, pesan_text, invert_prob=False)
+                else:
+                    model, model_label = load_enron_bilstm_model()
+                    prob = predict_spam_probability(model, pesan_text, invert_prob=invert_enron)
 
-        is_spam = prob >= threshold
-        label = "SPAM" if is_spam else "HAM (Normal)"
+            is_spam = prob >= threshold
+            label = "SPAM" if is_spam else "HAM (Normal)"
 
-        st.divider()
-        col1, col2 = st.columns(2)
-        col1.metric("Hasil Klasifikasi", label)
-        col2.metric("Probabilitas SPAM", f"{prob:.4f}")
+            st.divider()
+            col1, col2 = st.columns(2)
+            col1.metric("Hasil Klasifikasi", label)
+            col2.metric("Probabilitas SPAM", f"{prob:.4f}")
+            st.progress(prob)
 
-        if is_spam:
-            st.error(f"Pesan terdeteksi sebagai **SPAM** (probabilitas {prob:.2%} >= ambang {threshold:.0%}).")
-        else:
-            st.success(f"Pesan terdeteksi sebagai **HAM / Normal** (probabilitas {prob:.2%} < ambang {threshold:.0%}).")
+            if is_spam:
+                st.error(
+                    f"Pesan terdeteksi sebagai **SPAM** "
+                    f"(probabilitas **{prob:.2%}** ≥ ambang **{threshold:.0%}**)."
+                )
+            else:
+                st.success(
+                    f"Pesan terdeteksi sebagai **HAM / Normal** "
+                    f"(probabilitas **{prob:.2%}** < ambang **{threshold:.0%}**)."
+                )
 
-        st.caption(f"Model aktif: {model_label}")
+            st.caption(f"Model aktif: {model_label}")
+        except Exception as exc:
+            st.error("Terjadi kendala saat memuat model atau melakukan prediksi.")
+            st.code(str(exc), language="text")
