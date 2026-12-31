@@ -1,16 +1,40 @@
-﻿from pathlib import Path
+﻿from __future__ import annotations
+
+from pathlib import Path
 import json
+import sys
+from typing import Any
+
 import numpy as np
 import streamlit as st
-import tensorflow as tf
-import keras
+
+try:
+    import tensorflow as tf
+
+    TF_IMPORT_ERROR: str | None = None
+except Exception as exc:
+    tf = None  # type: ignore[assignment]
+    TF_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+
+try:
+    import keras
+
+    KERAS_IMPORT_ERROR: str | None = None
+except Exception as exc:
+    keras = None  # type: ignore[assignment]
+    KERAS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 try:
     import tensorflow_hub as hub
+
     HAS_TF_HUB = True
-except Exception:
-    hub = None
+    TF_HUB_ERROR: str | None = None
+except Exception as exc:
+    hub = None  # type: ignore[assignment]
     HAS_TF_HUB = False
+    TF_HUB_ERROR = f"{type(exc).__name__}: {exc}"
+
+TF_AVAILABLE = tf is not None and keras is not None
 
 st.set_page_config(
     page_title="Spam Detection (NLP & Deep Learning)",
@@ -44,7 +68,9 @@ def _extract_use_handle(config_path: Path) -> str:
     return DEFAULT_USE_HANDLE
 
 
-def _build_use_keras_model(use_handle: str) -> keras.Model:
+def _build_use_keras_model(use_handle: str) -> Any:
+    if not TF_AVAILABLE:
+        raise RuntimeError(f"TensorFlow/Keras tidak tersedia: {TF_IMPORT_ERROR or KERAS_IMPORT_ERROR}")
     if not HAS_TF_HUB or hub is None:
         raise RuntimeError("TensorFlow Hub tidak tersedia di environment ini.")
 
@@ -56,7 +82,7 @@ def _build_use_keras_model(use_handle: str) -> keras.Model:
 
     text_input = keras.Input(shape=(), dtype=tf.string, name="text_input")
 
-    def _encode(inputs):
+    def _encode(inputs: Any) -> Any:
         strings = tf.cast(tf.reshape(inputs, [-1]), tf.string)
         return use_layer(strings)
 
@@ -74,7 +100,13 @@ def _build_use_keras_model(use_handle: str) -> keras.Model:
 
 
 @st.cache_resource(show_spinner=False)
-def load_sms_use_model() -> tuple[keras.Model, str]:
+def load_sms_use_model() -> tuple[Any, str]:
+    if not TF_AVAILABLE:
+        raise RuntimeError(
+            "TensorFlow/Keras tidak dapat dimuat di runtime ini "
+            f"(Python {sys.version.split()[0]}). Detail: {TF_IMPORT_ERROR or KERAS_IMPORT_ERROR}"
+        )
+
     keras_full = MODELS_DIR / "use_transfer_learning_model.keras"
     use_weights = MODELS_DIR / "use_transfer_learning.weights.h5"
     use_config = MODELS_DIR / "model_3_config.json"
@@ -109,7 +141,13 @@ def load_sms_use_model() -> tuple[keras.Model, str]:
 
 
 @st.cache_resource(show_spinner=False)
-def load_enron_bilstm_model() -> tuple[keras.Model, str]:
+def load_enron_bilstm_model() -> tuple[Any, str]:
+    if not TF_AVAILABLE:
+        raise RuntimeError(
+            "TensorFlow/Keras tidak dapat dimuat di runtime ini "
+            f"(Python {sys.version.split()[0]}). Detail: {TF_IMPORT_ERROR or KERAS_IMPORT_ERROR}"
+        )
+
     enron_keras = ENRON_DIR / "enron_model_2_bilstm.keras"
     if not enron_keras.exists():
         raise FileNotFoundError(
@@ -121,14 +159,19 @@ def load_enron_bilstm_model() -> tuple[keras.Model, str]:
 
 
 def predict_spam_probability(
-    model: keras.Model,
+    model: Any,
     text: str,
     invert_prob: bool = False,
 ) -> float:
+    if not TF_AVAILABLE:
+        raise RuntimeError("TensorFlow/Keras tidak tersedia untuk melakukan prediksi.")
+
     cleaned = text.strip()
     input_tensor = tf.constant([cleaned], dtype=tf.string)
     preds = model(input_tensor, training=False)
     raw_prob = float(tf.reshape(preds, [-1])[0].numpy())
+    if not np.isfinite(raw_prob):
+        raw_prob = 0.0
     raw_prob = float(np.clip(raw_prob, 0.0, 1.0))
     prob = (1.0 - raw_prob) if invert_prob else raw_prob
     return float(np.clip(prob, 0.0, 1.0))
@@ -139,6 +182,15 @@ st.caption(
     "Klasifikasi pesan **SPAM** vs **HAM** dengan pilihan model **SMS (USE Transfer Learning)** "
     "atau **Email Enron (Bi-LSTM)**."
 )
+
+if not TF_AVAILABLE:
+    py_ver = sys.version.split()[0]
+    st.warning(
+        f"Runtime aktif menggunakan **Python {py_ver}**, sehingga **TensorFlow/Keras** gagal di-import di lingkungan ini. "
+        "Untuk inferensi penuh kedua model, jalankan aplikasi secara lokal menggunakan `.venv` (`streamlit run app.py`)."
+    )
+    with st.expander("Detail teknis import"):
+        st.code(TF_IMPORT_ERROR or KERAS_IMPORT_ERROR or "Unknown error", language="text")
 
 with st.sidebar:
     st.header("Pengaturan Model & Prediksi")
@@ -167,8 +219,9 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Status Environment**")
-    st.write(f"TensorFlow: `{tf.__version__}`")
-    st.write(f"Keras: `{keras.__version__}`")
+    st.write(f"Python: `{sys.version.split()[0]}`")
+    st.write(f"TensorFlow: `{tf.__version__ if tf is not None else 'Tidak tersedia'}`")
+    st.write(f"Keras: `{keras.__version__ if keras is not None else 'Tidak tersedia'}`")
     st.write(f"TF-Hub tersedia: `{'Ya' if HAS_TF_HUB else 'Tidak'}`")
 
 if selected_model_mode == "SMS Spam (USE Transfer Learning)":
@@ -209,6 +262,10 @@ pesan_text = st.text_area(
 if st.button("Analisis Pesan", type="primary", use_container_width=True):
     if not pesan_text.strip():
         st.warning("Silakan masukkan isi pesan terlebih dahulu.")
+    elif not TF_AVAILABLE:
+        st.error(
+            "Inferensi model tidak dapat dijalankan karena TensorFlow/Keras tidak tersedia di runtime ini."
+        )
     else:
         try:
             with st.spinner("Memuat model dan menganalisis pesan..."):
@@ -226,7 +283,7 @@ if st.button("Analisis Pesan", type="primary", use_container_width=True):
             col1, col2 = st.columns(2)
             col1.metric("Hasil Klasifikasi", label)
             col2.metric("Probabilitas SPAM", f"{prob:.4f}")
-            st.progress(prob)
+            st.progress(float(np.clip(prob, 0.0, 1.0)))
 
             if is_spam:
                 st.error(
