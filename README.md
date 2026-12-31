@@ -1,6 +1,6 @@
-# 📩 Deteksi SMS Spam (NLP & Deep Learning)
+# 📩 Deteksi Spam SMS & Email (NLP & Deep Learning)
 
-Aplikasi web interaktif berbasis **Streamlit**, **TensorFlow**, dan **Keras** untuk mengklasifikasikan pesan singkat/SMS ke dalam kategori **SPAM** atau **HAM (Normal)** lengkap dengan pengaturan *threshold* probabilitas dan contoh pesan uji coba.
+Aplikasi web interaktif berbasis **Streamlit**, **TensorFlow**, dan **Keras** untuk mengklasifikasikan pesan SMS maupun email ke dalam kategori **SPAM** atau **HAM (Normal)** dengan dukungan pemilihan model (**SMS Spam - USE Transfer Learning** atau **Email Enron - Bi-LSTM**), pengaturan *threshold* probabilitas, serta contoh pesan uji coba.
 
 ---
 
@@ -22,19 +22,21 @@ Aplikasi web interaktif berbasis **Streamlit**, **TensorFlow**, dan **Keras** un
 ---
 
 ## 📌 Ringkasan Proyek
-Proyek ini membangun alur klasifikasi teks berbasis **Natural Language Processing (NLP)** dan **Deep Learning** menggunakan arsitektur **Universal Sentence Encoder (USE Transfer Learning)** yang dipadukan dengan lapisan klasifikasi *dense*, lalu disajikan melalui antarmuka web Streamlit agar mudah diuji secara langsung.
+Proyek ini membangun alur klasifikasi teks berbasis **Natural Language Processing (NLP)** dan **Deep Learning** pada dua skenario data:
+1. **SMS Spam (USE Transfer Learning):** Memanfaatkan *pretrained embedding* dari **Universal Sentence Encoder (USE)** yang dipadukan dengan lapisan klasifikasi *dense*.
+2. **Email Enron (Bi-LSTM):** Dilatih secara mandiri menggunakan dataset email Enron dengan arsitektur **Bidirectional LSTM (Bi-LSTM)** dan lapisan *text vectorization* / *embedding*.
 
 **Fitur utama pada aplikasi (`app.py`):**
+- **Pemilihan Model di Sidebar:** Beralih antara model **SMS Spam (USE Transfer Learning)** dan **Email Enron (Bi-LSTM)**.
 - **Pengaturan Ambang Batas (*Threshold*):** *Slider* probabilitas SPAM (`0.10 – 0.90`, *default* `0.50`) untuk menyesuaikan sensitivitas klasifikasi.
-- **Contoh Pesan Cepat:** Pilihan pesan uji coba (bahasa Inggris maupun Indonesia untuk skenario SPAM dan HAM) serta input teks bebas.
+- **Contoh Pesan Cepat & Input Teks Bebas:** Pilihan pesan uji coba (skenario SPAM dan HAM) serta kolom input teks manual.
 - **Hasil Probabilitas & Status:** Menampilkan label **SPAM** atau **HAM (Normal)** beserta nilai probabilitas SPAM.
 
 ---
 
 ## 🧠 Arsitektur Model & Struktur Proyek
-Pendekatan utama pada proyek ini memanfaatkan *transfer learning* dari **Universal Sentence Encoder (USE)** untuk mengubah teks menjadi representasi vektor berdimensi 512, dilanjutkan dengan lapisan klasifikasi *fully connected*:
-- **Representasi Teks:** Embedding berdimensi 512 (USE Transfer Learning).
-- **Lapisan Klasifikasi:** `Dense(64, activation="relu")` → `Dropout(0.3)` → `Dense(1, activation="sigmoid")`.
+- **Model SMS (USE Transfer Learning):** Representasi vektor berdimensi 512 dari USE dilanjutkan lapisan klasifikasi *dense* (`Dense` + `Dropout` + `Dense(1, activation="sigmoid")`).
+- **Model Email Enron (Bi-LSTM):** Pra-pemrosesan teks dan vektorisasi urutan kata diikuti lapisan **Bidirectional LSTM** dan lapisan klasifikasi biner (`sigmoid`).
 
 ### Struktur Folder Utama Repositori
 ```text
@@ -42,9 +44,13 @@ sms_spam_dl/
 ├── app.py                                                  # Aplikasi web Streamlit
 ├── requirements.txt                                        # Dependensi Python
 ├── runtime.txt                                             # Konfigurasi versi runtime Python
+├── .gitignore                                              # Aturan file yang diabaikan/di-track Git
 ├── models/
 │   ├── model_2_config.json                                 # Konfigurasi model eksperimen
 │   ├── model_3_config.json                                 # Konfigurasi model USE Transfer Learning
-│   └── use_transfer_learning.weights.h5                    # Bobot model transfer learning
+│   ├── use_transfer_learning.weights.h5                    # Bobot model transfer learning
+│   └── enron/
+│       └── enron_model_2_bilstm.keras                      # Model Bi-LSTM dataset Enron
 └── notebooks/
-    └── SMS_Spam_Detection_using_TensorFlow_in_Python.ipynb # Notebook eksperimen & pelatihan
+    ├── SMS_Spam_Detection_using_TensorFlow_in_Python.ipynb # Notebook eksperimen SMS Spam
+    └── enron_spam_detection_tensorflow.ipynb               # Notebook eksperimen Email Enron (Bi-LSTM)
